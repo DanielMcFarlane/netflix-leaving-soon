@@ -10,10 +10,10 @@
 window.NFLX = window.NFLX || {};
 
 window.NFLX.View = (function () {
-  const createElement = (tag, props = {}, children = []) => {
+  const createElement = (tag, attributes = {}, children = []) => {
     const element = document.createElement(tag);
 
-    for (const [key, value] of Object.entries(props)) {
+    for (const [key, value] of Object.entries(attributes)) {
       if (key.startsWith("on") && typeof value === "function") {
         element.addEventListener(key.slice(2).toLowerCase(), value);
       } else if (key === "style") {
@@ -44,6 +44,11 @@ window.NFLX.View = (function () {
     return loadingOverlay;
   };
 
+  const getModalHeaderText = (hasTitles, scanned) => {
+    if (hasTitles) return "Leaving Soon";
+    return scanned ? "No Titles Found" : "Something Went Wrong";
+  };
+
   const createModalHeader = (headerText) =>
     createElement("div", { className: "nflx-modal-header" }, [
       createElement("h3", {
@@ -57,9 +62,9 @@ window.NFLX.View = (function () {
     if (!scanned || titles.length === 0) {
       return createElement("div", {
         className: "nflx-modal-body-empty",
-        textContent: !scanned
-          ? "We could not scan the page. The layout may have changed or the page hasn't fully loaded."
-          : "No titles in your list are leaving soon.",
+        textContent: scanned
+          ? "No titles in your list are leaving soon."
+          : "We could not scan the page. The layout may have changed or the page hasn't fully loaded.",
       });
     }
 
@@ -69,7 +74,9 @@ window.NFLX.View = (function () {
       titles.map(({ title, id }) =>
         createElement("li", { className: "nflx-list-item" }, [
           createElement("a", {
-            href: `https://www.netflix.com/title/${id}`,
+            href: id
+              ? `https://www.netflix.com/title/${id}`
+              : `https://www.netflix.com/search?q=${encodeURIComponent(title)}`,
             textContent: title,
             className: "nflx-list-link",
             target: "_blank",
@@ -97,13 +104,7 @@ window.NFLX.View = (function () {
   const buildAndShowModal = ({ titles, scanned }) => {
     document.getElementById("nflx-modal")?.remove();
 
-    const hasList = titles.length > 0;
-    const headerText = hasList
-      ? "Leaving Soon"
-      : !scanned
-        ? "Something Went Wrong"
-        : "No Titles Found";
-
+    const headerText = getModalHeaderText(titles.length > 0, scanned);
     const modalDialog = createElement(
       "dialog",
       {
@@ -122,77 +123,8 @@ window.NFLX.View = (function () {
     modalDialog.showModal();
   };
 
-  const buildGrid = (headingElement, containerElement, cards) => {
-    if (!cards.length) return false;
-
-    document.getElementById("netflix-mylist-grid")?.remove();
-
-    const gridTitle = createElement("h2", {
-      textContent: "My List",
-      style:
-        "color: #fff; font-size: 1.6rem; font-weight: 600; margin: 10px 0 20px;",
-    });
-
-    const gridItems = cards.map((card) => {
-      const imgProps = {
-        src: card.src,
-        alt: card.title,
-      };
-
-      if (card.srcset) imgProps.srcset = card.srcset;
-
-      const cardImage = createElement("img", imgProps);
-      const itemProps = {
-        className: "nflx-grid-card",
-        style: `cursor: ${card.href ? "pointer" : "default"};`,
-      };
-
-      if (card.href) itemProps.href = card.href;
-
-      return createElement(card.href ? "a" : "div", itemProps, [cardImage]);
-    });
-
-    const cardGrid = createElement(
-      "div",
-      {
-        style:
-          "display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 16px 10px; width: 100%; padding: 20px 0;",
-      },
-      gridItems,
-    );
-
-    const gridWrapper = createElement(
-      "section",
-      {
-        id: "netflix-mylist-grid",
-        style: "padding: 10px 3vw 50px; box-sizing: border-box; width: 100%;",
-      },
-      [gridTitle, cardGrid],
-    );
-
-    // Locate the highest level container of the original row to hide and replace it
-    let originalSectionContainer = headingElement.parentElement;
-    while (
-      originalSectionContainer &&
-      !originalSectionContainer.contains(containerElement)
-    ) {
-      originalSectionContainer = originalSectionContainer.parentElement;
-    }
-
-    if (!originalSectionContainer) originalSectionContainer = containerElement;
-
-    originalSectionContainer.style.display = "none";
-    originalSectionContainer.parentNode.insertBefore(
-      gridWrapper,
-      originalSectionContainer.nextSibling,
-    );
-
-    return true;
-  };
-
   return {
     showLoadingScreen,
     buildAndShowModal,
-    buildGrid,
   };
 })();

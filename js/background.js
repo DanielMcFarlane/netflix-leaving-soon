@@ -7,7 +7,7 @@
 //  Manages extension icon visibility and injects core scripts on click.
 //
 
-browser.action.disable(); // Disable the extension icon by default until a Netflix tab is detected
+browser.action.disable();
 
 const updateIconState = (tabId, url) => {
   url?.includes("netflix.com")
@@ -15,8 +15,9 @@ const updateIconState = (tabId, url) => {
     : browser.action.disable(tabId);
 };
 
-browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (tab.url) updateIconState(tabId, tab.url);
+browser.tabs.onUpdated.addListener((tabId, _changeInfo, tab) => {
+  if (!tab.url) return;
+  updateIconState(tabId, tab.url);
 });
 
 browser.tabs.onActivated.addListener(async ({ tabId }) => {

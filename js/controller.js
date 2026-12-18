@@ -4,133 +4,206 @@
 //
 //  Created by Daniel McFarlane on 10/06/2025
 //
-//  Orchestrates the scrolling logic and connects the Model to the View
+//  Orchestrates the scrolling logic and connects the Model to the View.
 //
 
 (async function () {
-  const ALLOW_DATA_ONLY_MATCHES = true; // Include network/script matches even when no visible badge is found
-  const DEBUG = false; // Log matched titles to the console
+  const ALLOW_DATA_ONLY_MATCHES = true;
+  const DEBUG = false; // Toggle for console debugging
 
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const sleep = (milliseconds) =>
+    new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+  const normaliseTitle = (text) =>
+    (text || "").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+
+  const mergeCards = (collectedCards, cards) => {
+    let addedCount = 0;
+
+    for (const card of cards) {
+      const existingCard = collectedCards.get(card.key);
+
+      if (!existingCard) {
+        collectedCards.set(card.key, card);
+        addedCount++;
+        continue;
+      }
+
+      if (card.hasLeavingBadge && !existingCard.hasLeavingBadge) {
+        existingCard.hasLeavingBadge = true;
+      }
+    }
+
+    return addedCount;
+  };
 
   const scanList = async () => {
-    const initialCarousel = window.NFLX.Model.findCarousel();
-    if (!initialCarousel) {
-      return { cards: [], scanned: false, heading: null, container: null };
+    let grid = window.NFLX.Model.findGrid();
+    if (!grid) return { cards: [], scanned: false };
+
+    if (grid.tab && !window.NFLX.Model.tabIsSelected(grid.tab)) {
+      try {
+        grid.tab.click();
+      } catch {}
+      await sleep(1000);
+      grid = window.NFLX.Model.findGrid() || grid;
     }
 
     const collectedCards = new Map();
-    let container = initialCarousel.container;
+    const startScrollY = window.scrollY;
+    const emergencyStopLimit = 250;
+    const idleLimit = 4;
     let idleScans = 0;
     let scanIteration = 0;
-    const EMERGENCY_STOP_LIMIT = 250;
-    const IDLE_LIMIT = 8;
 
-    while (scanIteration < EMERGENCY_STOP_LIMIT && idleScans < IDLE_LIMIT) {
+    window.scrollTo(0, 0);
+
+    while (scanIteration < emergencyStopLimit && idleScans < idleLimit) {
       scanIteration++;
 
-      const activeCarousel = window.NFLX.Model.findCarousel();
+      grid = window.NFLX.Model.findGrid() || grid;
+      const addedCount = mergeCards(
+        collectedCards,
+        window.NFLX.Model.getCards(grid, new Set(collectedCards.keys())),
+      );
 
-      if (activeCarousel?.container) container = activeCarousel.container;
+      // Scroll incrementally so lazy-loaded and virtualised rows are captured
+      const scroller = document.scrollingElement || document.documentElement;
+      const atBottom =
+        Math.ceil(window.scrollY + window.innerHeight) >=
+        scroller.scrollHeight - 4;
 
-      const cards = window.NFLX.Model.getCards(container);
-      const previousCardCount = collectedCards.size;
+      idleScans = atBottom && addedCount === 0 ? idleScans + 1 : 0;
 
-      for (const card of cards) {
-        const existing = collectedCards.get(card.key);
+      atBottom
+        ? window.scrollTo(0, scroller.scrollHeight)
+        : window.scrollBy(0, Math.round(window.innerHeight * 0.8));
 
-        if (!existing) {
-          collectedCards.set(card.key, card);
-        } else if (card.hasLeavingBadge && !existing.hasLeavingBadge) {
-          existing.hasLeavingBadge = true;
-        }
-      }
-
-      const newCardsAdded = collectedCards.size - previousCardCount;
-      idleScans = newCardsAdded === 0 ? idleScans + 1 : 0;
-
-      // Trigger hover-dependent controls that Netflix may not render otherwise
-      try {
-        container.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
-        container.dispatchEvent(new MouseEvent("mouseenter"));
-      } catch {}
-
-      const nextArrows = window.NFLX.Model.findNextControls(container);
-
-      if (!nextArrows || nextArrows.length === 0) break;
-
-      try {
-        nextArrows[nextArrows.length - 1].click();
-      } catch {}
-      await sleep(750);
+      await sleep(atBottom ? 600 : 300);
     }
 
-    const finalCarousel = window.NFLX.Model.findCarousel();
+    grid = window.NFLX.Model.findGrid() || grid;
+    mergeCards(
+      collectedCards,
+      window.NFLX.Model.getCards(grid, new Set(collectedCards.keys())),
+    );
 
-    if (finalCarousel?.container) container = finalCarousel.container;
-
-    for (const card of window.NFLX.Model.getCards(container)) {
-      const existing = collectedCards.get(card.key);
-
-      if (!existing) collectedCards.set(card.key, card);
-      else if (card.hasLeavingBadge) existing.hasLeavingBadge = true;
+    if (DEBUG) {
+      console.info(
+        `[Netflix Leaving Soon] cards=${collectedCards.size} iterations=${scanIteration}`,
+      );
     }
 
-    const finalCarouselState =
-      window.NFLX.Model.findCarousel() || initialCarousel;
+    window.scrollTo(0, startScrollY);
 
     return {
       cards: [...collectedCards.values()],
       scanned: true,
-      heading: finalCarouselState.heading,
-      container: finalCarouselState.container,
     };
   };
 
-  const init = async () => {
-    let loadScreen;
+  const deduplicateTitles = (titles) => {
+    // Cards matched by badge alone can duplicate entries matched by ID
+    const seenKeys = new Set();
+
+    return titles.filter(({ id, title }) => {
+      const dedupeKey = normaliseTitle(title || id);
+      if (seenKeys.has(dedupeKey)) return false;
+      seenKeys.add(dedupeKey);
+      return true;
+    });
+  };
+
+  const logDebugSummary = (
+    scanResult,
+    matchedCards,
+    leavingSoonTitles,
+    badgeArtTokenCount,
+  ) => {
+    console.info(
+      `[Netflix Leaving Soon] ${leavingSoonTitles.length} leaving soon in My List ` +
+        `(scanned ${scanResult.cards.length} titles; ${badgeArtTokenCount} badge images known)`,
+    );
+
+    if (matchedCards.length) {
+      console.table(
+        matchedCards.map(({ card, viaDom, viaData }) => ({
+          title: card.title,
+          id: card.id,
+          badgeInDom: viaDom,
+          inNetworkOrScriptData: viaData,
+        })),
+      );
+    }
+
+    if (leavingSoonTitles.length) {
+      console.table(
+        leavingSoonTitles.map(({ title, id }) => ({
+          title,
+          id,
+          url: id ? `https://www.netflix.com/title/${id}` : "",
+        })),
+      );
+    }
+  };
+
+  const initialise = async () => {
+    let loadingOverlay;
 
     try {
-      loadScreen = window.NFLX.View.showLoadingScreen();
+      loadingOverlay = window.NFLX.View.showLoadingScreen();
 
       const scanResult = await scanList();
       const leavingSoonData = window.NFLX.Model.getLeavingSoonDetails();
+      const leavingTitleKeys = new Set(
+        [...leavingSoonData.values()]
+          .map(({ title }) => normaliseTitle(title))
+          .filter(Boolean),
+      );
 
-      const candidates = scanResult.cards
-        .filter((card) => card.id)
+      const badgeArtTokens = [...window.NFLX.Model.getBadgeArtTokens()];
+      const hasBadgeArt = (card) =>
+        badgeArtTokens.some(
+          (token) => card.src.includes(token) || card.srcset.includes(token),
+        );
+
+      const matchedCards = scanResult.cards
+        .filter((card) => card.id || (card.hasLeavingBadge && card.title))
         .map((card) => ({
           card,
-          viaDom: card.hasLeavingBadge,
-          viaData: leavingSoonData.has(card.id),
+          viaDom: card.hasLeavingBadge || hasBadgeArt(card),
+          viaData:
+            leavingSoonData.has(card.id) ||
+            (Boolean(card.title) &&
+              leavingTitleKeys.has(normaliseTitle(card.title))),
         }))
         .filter(
           ({ viaDom, viaData }) =>
             viaDom || (ALLOW_DATA_ONLY_MATCHES && viaData),
         );
 
-      if (DEBUG) {
-        console.table(
-          candidates.map(({ card, viaDom, viaData }) => ({
-            title: card.title,
-            id: card.id,
-            badgeInDom: viaDom,
-            inNetworkOrScriptData: viaData,
-          })),
-        );
-      }
-
-      const leavingSoonTitles = candidates
-        .map(({ card }) => ({
+      let leavingSoonTitles = deduplicateTitles(
+        matchedCards.map(({ card }) => ({
           id: card.id,
           title: card.title || leavingSoonData.get(card.id)?.title || "",
-        }))
-        .sort((a, b) => a.title.localeCompare(b.title));
+        })),
+      );
 
-      if (scanResult.scanned && scanResult.heading) {
-        window.NFLX.View.buildGrid(
-          scanResult.heading,
-          scanResult.container,
-          scanResult.cards,
+      if (scanResult.cards.length === 0 && leavingSoonData.size > 0) {
+        leavingSoonTitles = [...leavingSoonData.values()].map(
+          ({ id, title }) => ({ id, title }),
+        );
+        scanResult.scanned = true;
+      }
+
+      leavingSoonTitles.sort((a, b) => a.title.localeCompare(b.title));
+
+      if (DEBUG) {
+        logDebugSummary(
+          scanResult,
+          matchedCards,
+          leavingSoonTitles,
+          badgeArtTokens.length,
         );
       }
 
@@ -141,9 +214,9 @@
     } catch (error) {
       console.error("Netflix Leaving Soon Extension Error:", error);
     } finally {
-      loadScreen?.remove();
+      loadingOverlay?.remove();
     }
   };
 
-  init();
+  initialise();
 })();

@@ -19,7 +19,7 @@ The easiest way to use the scanner is to install the official Firefox Add-on:
 ## Features
 
 - **On-Demand Scanning:** Runs only when you click the extension icon, preserving your browser's speed and memory.
-- **Automated Scrolling:** Automatically scrolls through your entire list to capture hidden or unloaded titles.
+- **Automated Scrolling:** Automatically scrolls through your entire list to capture hidden or unloaded titles. Works with the grid layout of My List and the older carousel layout.
 - **Smart Filtering:** Removes duplicate entries so you get a clean, organised list of what is leaving.
 - **Secure Quick Links:** Click any scanned title to safely open its Netflix page in a new tab.
 
@@ -47,5 +47,5 @@ The project follows a standard Model-View-Controller (MVC) pattern:
 
 - **`background.js`:** Manages extension state and dynamically injects content scripts to prevent background resource usage.
 - **`controller.js`:** Handles auto-scrolling to bypass lazy loading and coordinates between the model and view.
-- **`model.js`:** Parses the DOM using the `data-ui-tracking-context` attribute for reliable data extraction against changing CSS classes.
+- **`model.js`:** Detects the layout (grid under the My List tab, or legacy carousel) and parses the DOM using the `data-ui-tracking-context` attribute for reliable data extraction against changing CSS classes.
 - **`view.js`:** Builds and renders the UI using a custom DOM helper function, keeping the project dependency-free.

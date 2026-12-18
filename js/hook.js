@@ -4,7 +4,7 @@
 //
 //  Created by Daniel McFarlane on 18/10/2026
 //
-//  Intercepts fetch and XHR responses to find titles tagged "leaving.soon"
+//  Intercepts fetch and XHR responses to find titles tagged "leaving.soon".
 //
 
 (function () {
@@ -12,72 +12,131 @@
   window.__nflxLeavingHooked = true;
 
   const DOM_DATA_ATTRIBUTE = "data-nflx-leaving";
-  const LEAVING_REGEX = /leaving(?:[.\s\_-]|%2e|%20)?soon/i;
+  const ART_ATTRIBUTE = "data-nflx-leaving-art";
+  const LEAVING_REGEX =
+    /leaving(?:[.\s_-]|%2e|%20|\\+x2e|\\+u002e|\\+x20|\\+u0020)?soon/i;
+  const BADGE_KEY_REGEX =
+    /BADGE(?:\||\\+x7c|\\+u007c|%7c)leaving(?:[.\s_-]|%2e|%20|\\+x2e|\\+u002e|\\+x20|\\+u0020)?soon/gi;
+  const ART_TOKEN_REGEX = /AAAA[A-Za-z0-9_-]{46,}/;
+  const ENTITY_VALUE_REGEX = /(?:Video|Movie|Show|Series):(\d{5,10})(?:\D|$)/;
+  const TITLE_TYPENAME_REGEX = /^(?:Video|Movie|Show|Series|Season)$/;
   const MAX_BADGE_STRING_LENGTH = 100;
-  const MAX_DEPTH = 80;
+  const MAX_TRAVERSAL_DEPTH = 80;
+  const MAX_ARRAYBUFFER_BYTES = 5_000_000;
+
   const capturedTitles = new Map();
-  let debounceTimer = null;
+  const capturedArtTokens = new Set();
+  let publishTimer = null;
 
   const publishToDOM = () => {
-    clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => {
+    clearTimeout(publishTimer);
+    publishTimer = setTimeout(() => {
       try {
         document.documentElement.setAttribute(
           DOM_DATA_ATTRIBUTE,
           JSON.stringify([...capturedTitles.values()]),
         );
+        document.documentElement.setAttribute(
+          ART_ATTRIBUTE,
+          JSON.stringify([...capturedArtTokens]),
+        );
       } catch {}
     }, 100);
   };
 
-  const isId = (val) =>
-    (typeof val === "string" || typeof val === "number") &&
-    /^\d+$/.test(String(val));
+  const isNumericId = (value) =>
+    (typeof value === "string" || typeof value === "number") &&
+    /^\d+$/.test(String(value));
 
-  const getVideoId = (node, parentKey) => {
+  const extractVideoId = (node, parentKey) => {
     if (typeof parentKey === "string") {
-      const match = parentKey.match(/^Video:(\d+)(?:_.*)?$/);
-      if (match) return match[1];
+      const parentMatch = parentKey.match(/^Video:(\d+)(?:_.*)?$/);
+      if (parentMatch) return parentMatch[1];
     }
 
-    if (node.__typename === "Video" && isId(node.videoId ?? node.id)) {
+    if (node.__typename === "Video" && isNumericId(node.videoId ?? node.id)) {
       return String(node.videoId ?? node.id);
     }
 
-    if (isId(node.videoId)) return String(node.videoId);
-    if (isId(node.summary?.id)) return String(node.summary.id);
+    if (isNumericId(node.videoId)) return String(node.videoId);
+    if (isNumericId(node.titleId)) return String(node.titleId);
+    if (isNumericId(node.summary?.id)) return String(node.summary.id);
+
+    for (const key of ["unifiedEntityId", "entityId", "id", "videoEntityId"]) {
+      const entityMatch =
+        typeof node[key] === "string" && node[key].match(ENTITY_VALUE_REGEX);
+      if (entityMatch) return entityMatch[1];
+    }
+
+    if (TITLE_TYPENAME_REGEX.test(node.__typename || "") && isNumericId(node.id)) {
+      return String(node.id);
+    }
 
     return null;
   };
 
-  const parsePayload = (text) => {
+  const extractNodeTitle = (node, videoId) => {
+    if (typeof node.title === "string" && node.title.length < 200) {
+      return node.title;
+    }
+
+    const hasDisplayString =
+      videoId &&
+      typeof node.displayString === "string" &&
+      node.displayString.length < 200;
+
+    return hasDisplayString ? node.displayString : "";
+  };
+
+  const parseJsonPayload = (text) => {
     try {
       return JSON.parse(text);
     } catch {}
 
-    // Handle anti-hijacking prefixes before the JSON payload
-    const start = text.search(/[{[]/);
-    if (start > 0) {
-      try {
-        return JSON.parse(text.slice(start));
-      } catch {}
+    // Strip anti-hijacking prefixes before the JSON payload
+    const jsonStart = text.search(/[{[]/);
+    if (jsonStart <= 0) return null;
+
+    try {
+      return JSON.parse(text.slice(jsonStart));
+    } catch {
+      return null;
     }
-    return null;
+  };
+
+  const captureBadgeArtTokens = (payloadText) => {
+    // Badge artwork URLs share the same token as the card image src
+    let hasNewArt = false;
+
+    for (const badgeMatch of payloadText.matchAll(BADGE_KEY_REGEX)) {
+      const searchWindow = payloadText.slice(
+        badgeMatch.index,
+        badgeMatch.index + 700,
+      );
+      const token = searchWindow.match(ART_TOKEN_REGEX)?.[0]?.slice(0, 50);
+
+      if (token && !capturedArtTokens.has(token)) {
+        capturedArtTokens.add(token);
+        hasNewArt = true;
+      }
+    }
+
+    return hasNewArt;
   };
 
   const scanPayload = (payloadText) => {
     if (typeof payloadText !== "string" || payloadText.length < 20) return;
-
-    // Avoid traversing payloads that cannot contain a matching badge
     if (!LEAVING_REGEX.test(payloadText)) return;
 
-    const parsedData = parsePayload(payloadText);
-    if (!parsedData) return;
+    if (captureBadgeArtTokens(payloadText)) publishToDOM();
 
-    const found = [];
+    const parsedPayload = parseJsonPayload(payloadText);
+    if (!parsedPayload) return;
 
-    const scanNode = (node, parentKey, depth) => {
-      if (depth > MAX_DEPTH) return false;
+    const matchedTitles = [];
+
+    const traverseNode = (node, parentKey, depth) => {
+      if (depth > MAX_TRAVERSAL_DEPTH) return false;
 
       if (typeof node === "string") {
         return (
@@ -88,7 +147,7 @@
       if (Array.isArray(node)) {
         let hasBadge = false;
         for (const item of node) {
-          if (scanNode(item, null, depth + 1)) hasBadge = true;
+          if (traverseNode(item, null, depth + 1)) hasBadge = true;
         }
         return hasBadge;
       }
@@ -96,38 +155,40 @@
       if (node === null || typeof node !== "object") return false;
 
       let hasBadge = false;
-      for (const [key, val] of Object.entries(node)) {
-        if (scanNode(val, key, depth + 1)) hasBadge = true;
+      for (const [key, value] of Object.entries(node)) {
+        if (traverseNode(value, key, depth + 1)) hasBadge = true;
       }
 
-      const videoId = getVideoId(node, parentKey);
+      const videoId = extractVideoId(node, parentKey);
+      const plainTitle =
+        typeof node.title === "string" && node.title.length < 200
+          ? node.title
+          : "";
+      const nodeTitle = plainTitle || extractNodeTitle(node, videoId);
 
-      // Allow badges to propagate until they reach their enclosing video
-      if (!videoId) return hasBadge;
+      // Let badges propagate upwards until they reach their enclosing title node
+      if (!videoId && !(plainTitle && hasBadge)) return hasBadge;
 
-      // Video nodes claim their own badges rather than passing them upwards
       if (hasBadge) {
-        found.push({
-          id: videoId,
-          title: typeof node.title === "string" ? node.title : "",
-        });
+        matchedTitles.push({ id: videoId || "", title: nodeTitle });
       }
       return false;
     };
 
     try {
-      scanNode(parsedData, null, 0);
+      traverseNode(parsedPayload, null, 0);
     } catch {
       return;
     }
 
     let hasNewTitles = false;
 
-    for (const { id, title } of found) {
-      const existingRecord = capturedTitles.get(id);
+    for (const { id, title } of matchedTitles) {
+      const recordKey = id || `title:${title}`;
+      const existingRecord = capturedTitles.get(recordKey);
 
       if (!existingRecord || (!existingRecord.title && title)) {
-        capturedTitles.set(id, {
+        capturedTitles.set(recordKey, {
           id,
           title: title || existingRecord?.title || "",
         });
@@ -138,41 +199,55 @@
     if (hasNewTitles) publishToDOM();
   };
 
+  const extractXhrText = (xhr) => {
+    switch (xhr.responseType) {
+      case "":
+      case "text":
+        return xhr.responseText;
+      case "json":
+        return xhr.response ? JSON.stringify(xhr.response) : null;
+      case "arraybuffer":
+        return xhr.response && xhr.response.byteLength < MAX_ARRAYBUFFER_BYTES
+          ? new TextDecoder().decode(xhr.response)
+          : null;
+      default:
+        return null;
+    }
+  };
+
   const originalFetch = window.fetch;
 
   if (typeof originalFetch === "function") {
     window.fetch = function (...args) {
       const fetchPromise = originalFetch.apply(this, args);
+
       fetchPromise
         .then((response) => {
-          try {
-            const contentType = response.headers.get("content-type") || "";
+          const contentType = response.headers.get("content-type") || "";
+          if (!/json|text|javascript|octet-stream/i.test(contentType)) return;
 
-            if (/json|text|javascript/i.test(contentType)) {
-              response
-                .clone()
-                .text()
-                .then(scanPayload)
-                .catch(() => {});
-            }
-          } catch {}
+          response
+            .clone()
+            .text()
+            .then(scanPayload)
+            .catch(() => {});
         })
         .catch(() => {});
+
       return fetchPromise;
     };
   }
 
   const originalXhrSend = XMLHttpRequest.prototype.send;
+
   XMLHttpRequest.prototype.send = function (...args) {
     this.addEventListener("load", () => {
       try {
-        if (this.responseType === "" || this.responseType === "text") {
-          scanPayload(this.responseText);
-        } else if (this.responseType === "json" && this.response) {
-          scanPayload(JSON.stringify(this.response));
-        }
+        const payloadText = extractXhrText(this);
+        if (payloadText !== null) scanPayload(payloadText);
       } catch {}
     });
+
     return originalXhrSend.apply(this, args);
   };
 })();

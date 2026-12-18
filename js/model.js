@@ -4,25 +4,57 @@
 //
 //  Created by Daniel McFarlane on 10/06/2025
 //
-//  Handles data extraction from the Netflix DOM
+//  Handles data extraction from the Netflix DOM and inline page scripts.
 //
 
 window.NFLX = window.NFLX || {};
 
 window.NFLX.Model = (function () {
-  const LEAVING_REGEX = /leaving(?:[.\s\_-]|%2e|%20)?soon/i;
+  const LEAVING_REGEX =
+    /leaving(?:[.\s_-]|%2e|%20|\\+x2e|\\+u002e|\\+x20|\\+u0020)?soon/i;
 
-  // Match entity definitions rather than references so each entity's fields
+  // Match BADGE|leaving.soon even when | or . are hex-, unicode- or URL-escaped
+  const BADGE_KEY_REGEX =
+    /BADGE(?:\||\\+x7c|\\+u007c|%7c)leaving(?:[.\s_-]|%2e|%20|\\+x2e|\\+u002e|\\+x20|\\+u0020)?soon/gi;
+  const ART_TOKEN_REGEX = /AAAA[A-Za-z0-9_-]{46,}/;
+
+  // Match entity definitions rather than references so each entity's fields stay isolated
   const ENTITY_DEFINITION_REGEX =
     /(?:\\x22|\\\\"|")([A-Za-z]+):(\d+)([^"\\]*?)(?:\\x22|\\\\"|")\s*:\s*\\{/g;
+  const TITLE_URL_REGEX = /\/(?:watch|title)\/(\d+)|[?&]jbv=(\d+)/;
+
+  const extractTitleFromRegion = (videoTextRegion) => {
+    for (const titleMatch of videoTextRegion.matchAll(
+      /"displayString":"((?:\\.|[^"\\])*)"/g,
+    )) {
+      let candidate;
+      try {
+        candidate = JSON.parse(`"${titleMatch[1]}"`);
+      } catch {
+        candidate = titleMatch[1];
+      }
+
+      if (!LEAVING_REGEX.test(candidate)) return candidate;
+    }
+
+    return null;
+  };
+
+  const readHookedTitles = () => {
+    try {
+      const rawInjectedData =
+        document.documentElement.getAttribute("data-nflx-leaving");
+      return rawInjectedData ? JSON.parse(rawInjectedData) : [];
+    } catch {
+      return [];
+    }
+  };
 
   const getLeavingSoonDetails = () => {
     const leavingSoonMap = new Map();
-    const scripts = Array.from(document.scripts);
 
-    for (const script of scripts) {
+    for (const script of document.scripts) {
       const scriptText = script.textContent || "";
-
       if (!LEAVING_REGEX.test(scriptText)) continue;
 
       const entities = [];
@@ -38,35 +70,19 @@ window.NFLX.Model = (function () {
         });
       }
 
-      for (let i = 0; i < entities.length; i++) {
-        const entity = entities[i];
+      for (let index = 0; index < entities.length; index++) {
+        const entity = entities[index];
         if (entity.type !== "Video") continue;
 
-        const endIndex = Math.min(
-          entities[i + 1] ? entities[i + 1].keyStart : scriptText.length,
-          entity.start + 20000,
-        );
+        const nextEntityStart = entities[index + 1]?.keyStart ?? scriptText.length;
+        const endIndex = Math.min(nextEntityStart, entity.start + 20000);
         const videoTextRegion = scriptText.slice(entity.start, endIndex);
 
         if (!LEAVING_REGEX.test(videoTextRegion)) continue;
 
-        let videoTitle = null;
-        for (const titleMatch of videoTextRegion.matchAll(
-          /"displayString":"((?:\\.|[^"\\])*)"/g,
-        )) {
-          let candidate;
-          try {
-            candidate = JSON.parse(`"${titleMatch[1]}"`);
-          } catch {
-            candidate = titleMatch[1];
-          }
-          if (!LEAVING_REGEX.test(candidate)) {
-            videoTitle = candidate;
-            break;
-          }
-        }
-
+        const videoTitle = extractTitleFromRegion(videoTextRegion);
         const existingRecord = leavingSoonMap.get(entity.id);
+
         leavingSoonMap.set(entity.id, {
           id: entity.id,
           title: existingRecord?.title || videoTitle || entity.id,
@@ -74,67 +90,75 @@ window.NFLX.Model = (function () {
       }
     }
 
-    try {
-      const rawInjectedData =
-        document.documentElement.getAttribute("data-nflx-leaving");
-      const hookedTitles = rawInjectedData ? JSON.parse(rawInjectedData) : [];
+    for (const item of readHookedTitles()) {
+      if (!item?.id && !item?.title) continue;
 
-      for (const item of hookedTitles) {
-        if (!item?.id) continue;
+      const mapKey = item.id || `title:${item.title}`;
+      const existingRecord = leavingSoonMap.get(mapKey);
 
-        const existingRecord = leavingSoonMap.get(item.id);
-        leavingSoonMap.set(item.id, {
-          id: item.id,
-          title: existingRecord?.title || item.title || item.id,
-        });
-      }
-    } catch {}
+      leavingSoonMap.set(mapKey, {
+        id: item.id || "",
+        title: existingRecord?.title || item.title || item.id,
+      });
+    }
 
     return leavingSoonMap;
   };
 
-  const findMyListHeading = () => {
-    return [...document.querySelectorAll("h1,h2,h3,h4,div,span")].find(
-      (element) =>
-        element.children.length === 0 &&
-        element.textContent.trim() === "My List" &&
-        !element.closest('nav, header, [role="navigation"], [role="menubar"]'),
+  const extractArtTokenNearMatch = (text, matchIndex) => {
+    const afterToken = text
+      .slice(matchIndex, matchIndex + 1000)
+      .match(ART_TOKEN_REGEX)?.[0]
+      ?.slice(0, 50);
+
+    if (afterToken) return afterToken;
+
+    return (
+      text
+        .slice(Math.max(0, matchIndex - 700), matchIndex)
+        .match(ART_TOKEN_REGEX)?.[0]
+        ?.slice(0, 50) || null
     );
   };
 
-  const findCarousel = () => {
-    const headingElement = findMyListHeading();
+  const getBadgeArtTokens = () => {
+    const tokens = new Set();
 
-    if (headingElement) {
-      let currentContainer = headingElement.parentElement;
+    try {
+      const rawHookTokens = document.documentElement.getAttribute(
+        "data-nflx-leaving-art",
+      );
+      for (const token of rawHookTokens ? JSON.parse(rawHookTokens) : []) {
+        tokens.add(token);
+      }
+    } catch {}
 
-      for (let i = 0; i < 12 && currentContainer; i++) {
-        if (currentContainer.querySelectorAll("[data-virtual-slot]").length) {
-          return { heading: headingElement, container: currentContainer };
-        }
-        currentContainer = currentContainer.parentElement;
+    for (const script of document.scripts) {
+      const scriptText = script.textContent || "";
+      if (!BADGE_KEY_REGEX.test(scriptText)) continue;
+      BADGE_KEY_REGEX.lastIndex = 0;
+
+      for (const match of scriptText.matchAll(BADGE_KEY_REGEX)) {
+        const token = extractArtTokenNearMatch(scriptText, match.index);
+        if (token) tokens.add(token);
       }
     }
 
-    // Use the URL to identify My List when the heading is localised
-    if (/my-list/i.test(location.pathname)) {
-      const firstVirtualSlot = document.querySelector("[data-virtual-slot]");
-
-      if (firstVirtualSlot) {
-        const fallbackContainer =
-          firstVirtualSlot.closest(".mainView, main, [role='main']") ||
-          document.body;
-        return { heading: null, container: fallbackContainer };
-      }
-    }
-
-    return null;
+    return tokens;
   };
 
-  const slotHasLeavingBadge = (slotElement) => {
+  const extractVideoIdFromUrl = (url) => {
+    const match = (url || "").match(TITLE_URL_REGEX);
+    return match ? match[1] || match[2] || "" : "";
+  };
+
+  const isExtensionElement = (element) =>
+    Boolean(element.closest("#nflx-modal, .nflx-loader-overlay"));
+
+  const elementHasLeavingBadge = (containerElement) => {
     const badgeAttributes = ["aria-label", "data-uia", "title"];
 
-    for (const element of slotElement.querySelectorAll("*")) {
+    for (const element of containerElement.querySelectorAll("*")) {
       if (element.children.length === 0) {
         const text = (element.textContent || "").trim();
         if (text && text.length <= 40 && LEAVING_REGEX.test(text)) return true;
@@ -151,98 +175,133 @@ window.NFLX.Model = (function () {
     return false;
   };
 
-  const getCards = (carouselContainer) => {
-    const virtualSlots = [
-      ...carouselContainer.querySelectorAll("[data-virtual-slot]"),
+  const findMyListTab = () => {
+    const candidates = [
+      ...document.querySelectorAll(
+        'button, [role="tab"], [role="button"], a, li',
+      ),
     ];
-    const extractedCards = [];
 
-    for (const slotElement of virtualSlots) {
-      const cardLink = slotElement.querySelector("a[href]");
-      const cardUrl = cardLink?.href || "";
+    return candidates.find((element) => {
+      if (isExtensionElement(element)) return false;
+      if (element.closest('nav, header, [role="navigation"], [role="menubar"]')) {
+        return false;
+      }
+      if (element.querySelector("img")) return false;
+      return (element.textContent || "").trim() === "My List";
+    });
+  };
+
+  const tabIsSelected = (tab) => {
+    if (!tab) return true;
+    const selectedAttribute =
+      tab.getAttribute("aria-selected") ?? tab.getAttribute("aria-pressed");
+    return selectedAttribute !== null ? selectedAttribute === "true" : true;
+  };
+
+  const findGrid = () => {
+    if (!/my-list|my-netflix/i.test(location.pathname)) return null;
+
+    return { tab: findMyListTab() || null, container: document.body };
+  };
+
+  // Climb from a link to the largest container holding only that single title
+  const findCardRoot = (anchor, boundary) => {
+    let currentNode = anchor;
+
+    for (let depth = 0; depth < 6; depth++) {
+      const parent = currentNode.parentElement;
+      if (!parent || parent === boundary || parent === document.body) break;
+
+      let titleLinkCount = 0;
+      for (const link of parent.querySelectorAll("a[href]")) {
+        if (TITLE_URL_REGEX.test(link.href) && ++titleLinkCount > 1) break;
+      }
+      if (titleLinkCount > 1) break;
+
+      currentNode = parent;
+    }
+
+    return currentNode;
+  };
+
+  const extractVideoIdFromElement = (element) => {
+    let currentNode = element;
+
+    for (let depth = 0; depth < 4 && currentNode; depth++) {
+      const fromHref = extractVideoIdFromUrl(
+        currentNode.getAttribute?.("href") || "",
+      );
+      if (fromHref) return fromHref;
+
+      for (const attribute of currentNode.attributes || []) {
+        if (!/^data-/.test(attribute.name)) continue;
+
+        const fromUrl = extractVideoIdFromUrl(attribute.value);
+        if (fromUrl) return fromUrl;
+
+        if (/video-?id|title-?id/i.test(attribute.name)) {
+          const digits = attribute.value.match(/^\d+$/)?.[0];
+          if (digits) return digits;
+        }
+      }
+
+      currentNode = currentNode.parentElement;
+    }
+
+    return "";
+  };
+
+  const isAfterTab = (grid, element) =>
+    !grid.tab ||
+    Boolean(
+      grid.tab.compareDocumentPosition(element) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+
+  const getCards = (grid, knownKeys = new Set()) => {
+    const cards = [];
+    const seenIds = new Set();
+
+    for (const anchor of document.querySelectorAll("a[href]")) {
+      if (isExtensionElement(anchor)) continue;
+
+      // Skip rows above the tab bar such as Continue Watching
+      if (!isAfterTab(grid, anchor)) continue;
+
       const videoId =
-        cardUrl.match(/\/(?:watch|title)\/(\d+)/)?.[1] ||
-        cardUrl.match(/jbv=(\d+)/)?.[1] ||
-        "";
+        extractVideoIdFromUrl(anchor.href) || extractVideoIdFromElement(anchor);
+      if (!videoId || seenIds.has(videoId) || knownKeys.has(videoId)) continue;
 
-      const cardImage = slotElement.querySelector("img");
+      const cardRoot = findCardRoot(anchor, grid.container);
+      const cardImage =
+        cardRoot.querySelector("img") || anchor.querySelector("img");
+      if (!cardImage && !anchor.textContent.trim()) continue;
 
-      const uniqueKey = videoId || cardUrl || cardImage?.src || "";
-
-      if (!uniqueKey) continue;
-
-      const hasLeavingBadge = slotHasLeavingBadge(slotElement);
-
-      extractedCards.push({
-        key: uniqueKey,
+      seenIds.add(videoId);
+      cards.push({
+        key: videoId,
         id: videoId,
-        href: cardUrl,
+        href: anchor.href,
         src: cardImage?.src || "",
         srcset: cardImage?.srcset || "",
         title:
           cardImage?.alt ||
-          cardLink?.getAttribute("aria-label") ||
-          cardLink?.textContent?.trim() ||
+          anchor.getAttribute("aria-label") ||
+          anchor.textContent?.trim() ||
           "",
-        hasLeavingBadge,
+        hasLeavingBadge: elementHasLeavingBadge(cardRoot),
       });
     }
 
-    return extractedCards;
-  };
-
-  const isVisible = (element) => {
-    const boundingBox = element.getBoundingClientRect();
-    return boundingBox.width > 0 && boundingBox.height > 0;
-  };
-
-  const isDisabled = (element) =>
-    element.disabled === true ||
-    element.getAttribute("aria-disabled") === "true" ||
-    element.hasAttribute("disabled");
-
-  const findNextControls = (carouselContainer) => {
-    const buttonCandidates = [
-      ...carouselContainer.querySelectorAll('button, [role="button"]'),
-    ];
-
-    return buttonCandidates.filter((buttonElement) => {
-      if (buttonElement.closest("[data-virtual-slot], a")) return false;
-
-      if (isDisabled(buttonElement) || !isVisible(buttonElement)) return false;
-
-      const elementLabel = [
-        buttonElement.getAttribute("aria-label"),
-        buttonElement.getAttribute("title"),
-        buttonElement.getAttribute("data-uia"),
-      ]
-        .filter(Boolean)
-        .join(" ")
-        .toLowerCase();
-
-      const elementClass = (
-        typeof buttonElement.className === "string"
-          ? buttonElement.className
-          : ""
-      ).toLowerCase();
-
-      return (
-        /\b(next|see more|more titles|scroll right|forward)\b/.test(
-          elementLabel,
-        ) ||
-        /handle-?next|next-?(btn|button|page|arrow)|slider-?next/.test(
-          elementClass,
-        ) ||
-        /handle-?next|next-?(btn|button|page|arrow)/.test(elementLabel)
-      );
-    });
+    return cards;
   };
 
   return {
     getLeavingSoonDetails,
-    findMyListHeading,
-    findCarousel,
+    getBadgeArtTokens,
+    findGrid,
+    tabIsSelected,
     getCards,
-    findNextControls,
   };
 })();
